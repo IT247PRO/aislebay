@@ -4,7 +4,8 @@ import type { Lane } from './domain';
 
 const COLORS: Record<Lane['status'], number> = { open: 0x22c55e, busy: 0xf59e0b, closed: 0x64748b, 'self-checkout': 0x38bdf8 };
 const CSS_COLORS: Record<Lane['status'], string> = { open: '#22c55e', busy: '#f59e0b', closed: '#64748b', 'self-checkout': '#38bdf8' };
-const CAMERAS: Record<string, [number, number, number]> = { overview: [17, 15, 21], lanes: [0, 9, 24], aisles: [-16, 7, 8] };
+// spherical presets: [theta, phi, radiusScale, targetX, targetZ]
+const CAMERAS: Record<string, [number, number, number, number, number]> = { overview: [0.62, 0.92, 1, 0, 1], lanes: [0, 1.02, 0.72, 0, 7], aisles: [-0.95, 1.0, 0.8, -4, -5] };
 
 export default function StoreScene({ lanes, selected, onSelect, camera }: { lanes: Lane[]; selected: number; onSelect: (id: number) => void; camera: string }) {
   const ref = useRef<HTMLDivElement>(null);
@@ -28,26 +29,25 @@ export default function StoreScene({ lanes, selected, onSelect, camera }: { lane
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     renderer.setSize(el.clientWidth || 800, H);
     renderer.domElement.style.display = 'block';
-    renderer.domElement.style.touchAction = 'manipulation';
+    renderer.domElement.style.touchAction = 'none'; // we handle drag/pinch ourselves
+    renderer.domElement.style.cursor = 'grab';
     el.appendChild(renderer.domElement);
 
     const onContextLost = (e: Event) => { e.preventDefault(); setFailed(true); };
     renderer.domElement.addEventListener('webglcontextlost', onContextLost);
 
-    const scene = new THREE.Scene(); scene.background = new THREE.Color(0x0b1220); scene.fog = new THREE.Fog(0x0b1220, 34, 75);
+    const scene = new THREE.Scene(); scene.background = new THREE.Color(0x0b1220); renderer.setClearColor(0x0b1220, 1);
     const cam = new THREE.PerspectiveCamera(45, (el.clientWidth || 800) / H, 0.1, 200);
-    const start = CAMERAS[state.current.camera] ?? CAMERAS.overview;
-    cam.position.set(start[0], start[1], start[2]); // start at the viewpoint, not inside the geometry
-    cam.lookAt(0, 1, 4);
-    scene.add(new THREE.AmbientLight(0xffffff, 0.85));
-    const dir = new THREE.DirectionalLight(0xffffff, 1.8); dir.position.set(10, 18, 8); scene.add(dir);
-    const floor = new THREE.Mesh(new THREE.PlaneGeometry(46, 30), new THREE.MeshStandardMaterial({ color: 0x16213a }));
+    scene.add(new THREE.HemisphereLight(0xffffff, 0x334155, 1.15));
+    scene.add(new THREE.AmbientLight(0xffffff, 0.75));
+    const dir = new THREE.DirectionalLight(0xffffff, 2.2); dir.position.set(10, 18, 8); scene.add(dir);
+    const floor = new THREE.Mesh(new THREE.PlaneGeometry(46, 30), new THREE.MeshStandardMaterial({ color: 0x24365e }));
     floor.rotation.x = -Math.PI / 2; scene.add(floor);
     const grid = new THREE.GridHelper(46, 23, 0x2b3f66, 0x1e2c4a); grid.position.y = 0.01; scene.add(grid);
     const palette = [0x22c55e, 0xef4444, 0xf59e0b, 0x38bdf8, 0xa78bfa, 0xfb7185];
     for (let a = 0; a < 5; a++) {
       const x = -14 + a * 5.2;
-      const shelf = new THREE.Mesh(new THREE.BoxGeometry(1.4, 2.6, 14), new THREE.MeshStandardMaterial({ color: 0x334155 }));
+      const shelf = new THREE.Mesh(new THREE.BoxGeometry(1.4, 2.6, 14), new THREE.MeshStandardMaterial({ color: 0x52637d }));
       shelf.position.set(x, 1.3, -5); scene.add(shelf);
       for (let i = 0; i < 42; i++) {
         const b = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.42, 0.32), new THREE.MeshStandardMaterial({ color: palette[(a + i) % palette.length] }));
@@ -74,14 +74,50 @@ export default function StoreScene({ lanes, selected, onSelect, camera }: { lane
       }
     });
     const ray = new THREE.Raycaster(); const mouse = new THREE.Vector2();
-    const tap = (e: PointerEvent) => {
+    // Orbit state (custom, touch-first): drag rotates, pinch/wheel zooms, tap selects lane
+    const baseRadius = () => ((el.clientWidth || 800) / H < 1.2 ? 40 : 34);
+    let theta = 0.62, phi = 0.92, radius = baseRadius();
+    let thetaGoal = theta, phiGoal = phi, radiusGoal = radius;
+    const target = new THREE.Vector3(0, 1, 1); const targetGoal = target.clone();
+    let lastCamera = '';
+    const applyPreset = (name: string) => {
+      const c = CAMERAS[name] ?? CAMERAS.overview;
+      thetaGoal = c[0]; phiGoal = c[1]; radiusGoal = baseRadius() * c[2]; targetGoal.set(c[3], 1, c[4]);
+    };
+    applyPreset(state.current.camera); theta = thetaGoal; phi = phiGoal; radius = radiusGoal; target.copy(targetGoal); lastCamera = state.current.camera;
+    const pointers = new Map<number, { x: number; y: number }>();
+    let moved = 0, pinchDist = 0;
+    const onDown = (e: PointerEvent) => { pointers.set(e.pointerId, { x: e.clientX, y: e.clientY }); moved = 0; pinchDist = 0; try { renderer.domElement.setPointerCapture(e.pointerId); } catch { /* iOS older */ } };
+    const onMove = (e: PointerEvent) => {
+      const prev = pointers.get(e.pointerId); if (!prev) return;
+      const dx = e.clientX - prev.x, dy = e.clientY - prev.y;
+      pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (pointers.size === 2) {
+        const pts = [...pointers.values()];
+        const d = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+        if (pinchDist > 0 && d > 0) radiusGoal = THREE.MathUtils.clamp(radiusGoal * (pinchDist / d), 16, 70);
+        pinchDist = d; moved += 10; return;
+      }
+      moved += Math.abs(dx) + Math.abs(dy);
+      thetaGoal -= dx * 0.006;
+      phiGoal = THREE.MathUtils.clamp(phiGoal - dy * 0.005, 0.3, 1.35);
+    };
+    const onUp = (e: PointerEvent) => {
+      const wasTap = pointers.size === 1 && moved < 8;
+      pointers.delete(e.pointerId); pinchDist = 0;
+      if (!wasTap) return;
       const r = renderer.domElement.getBoundingClientRect();
       mouse.set(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1);
       ray.setFromCamera(mouse, cam);
       const hit = ray.intersectObjects(laneMeshes)[0];
       if (hit) selectRef.current(hit.object.userData.laneId);
     };
-    renderer.domElement.addEventListener('pointerdown', tap);
+    const onWheel = (e: WheelEvent) => { e.preventDefault(); radiusGoal = THREE.MathUtils.clamp(radiusGoal + e.deltaY * 0.04, 16, 70); };
+    renderer.domElement.addEventListener('pointerdown', onDown);
+    renderer.domElement.addEventListener('pointermove', onMove);
+    renderer.domElement.addEventListener('pointerup', onUp);
+    renderer.domElement.addEventListener('pointercancel', onUp);
+    renderer.domElement.addEventListener('wheel', onWheel, { passive: false });
 
     const resize = () => {
       const w = el.clientWidth || 800;
@@ -95,13 +131,18 @@ export default function StoreScene({ lanes, selected, onSelect, camera }: { lane
     resize();
 
     let raf = 0; const clock = new THREE.Clock();
-    const targetVec = new THREE.Vector3();
     const animate = () => {
       raf = requestAnimationFrame(animate); const t = clock.getElapsedTime(); const s = state.current;
       beacons.forEach((b, i) => { const lane = s.lanes[i]; if (!lane) return; (b.material as THREE.MeshStandardMaterial).color.setHex(COLORS[lane.status]); (b.material as THREE.MeshStandardMaterial).emissive.setHex(COLORS[lane.status]); b.scale.setScalar(lane.id === s.selected ? 1.45 + Math.sin(t * 5) * 0.15 : 1); });
-      const target = CAMERAS[s.camera] ?? CAMERAS.overview;
-      cam.position.lerp(targetVec.set(target[0], target[1], target[2]), 0.06);
-      cam.lookAt(s.camera === 'aisles' ? -4 : 0, 1, s.camera === 'aisles' ? -5 : 4);
+      if (s.camera !== lastCamera) { lastCamera = s.camera; applyPreset(s.camera); }
+      theta += (thetaGoal - theta) * 0.12; phi += (phiGoal - phi) * 0.12; radius += (radiusGoal - radius) * 0.12;
+      target.lerp(targetGoal, 0.12);
+      cam.position.set(
+        target.x + radius * Math.sin(phi) * Math.sin(theta),
+        target.y + radius * Math.cos(phi),
+        target.z + radius * Math.sin(phi) * Math.cos(theta),
+      );
+      cam.lookAt(target);
       renderer.render(scene, cam);
     };
     try { animate(); } catch { setFailed(true); }
@@ -110,7 +151,11 @@ export default function StoreScene({ lanes, selected, onSelect, camera }: { lane
       cancelAnimationFrame(raf);
       ro?.disconnect();
       window.removeEventListener('resize', resize);
-      renderer.domElement.removeEventListener('pointerdown', tap);
+      renderer.domElement.removeEventListener('pointerdown', onDown);
+      renderer.domElement.removeEventListener('pointermove', onMove);
+      renderer.domElement.removeEventListener('pointerup', onUp);
+      renderer.domElement.removeEventListener('pointercancel', onUp);
+      renderer.domElement.removeEventListener('wheel', onWheel);
       renderer.domElement.removeEventListener('webglcontextlost', onContextLost);
       scene.traverse((o) => {
         const mesh = o as THREE.Mesh;
@@ -147,5 +192,10 @@ export default function StoreScene({ lanes, selected, onSelect, camera }: { lane
       </div>
     );
   }
-  return <div ref={ref} className="w-full overflow-hidden rounded-xl bg-[#0b1220]" style={{ height: 340 }} />;
+  return (
+    <div className="relative w-full overflow-hidden rounded-xl bg-[#0b1220]" style={{ height: 340 }}>
+      <div ref={ref} className="absolute inset-0" />
+      <span className="pointer-events-none absolute bottom-2 left-2 rounded-full bg-black/55 px-2.5 py-1 text-[11px] font-semibold text-slate-200">Drag to rotate · pinch to zoom · tap a lane</span>
+    </div>
+  );
 }
